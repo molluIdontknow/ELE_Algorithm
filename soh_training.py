@@ -3,6 +3,7 @@ import copy
 import hashlib
 import random
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -277,8 +278,83 @@ def save_checkpoint(result, split, path):
     print(f"Saved {path}")
     return checkpoint
 
-def show_diagnostics(result, split, config):
-    """Original validation permutation importance, test metrics, and six plots."""
+def save_report_plots(plot_importance, correlation_matrix, y_test, test_prediction,
+                      output_dir="report_plots", dpi=300):
+    """Save standalone report figures and a single ZIP for convenient download."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths = []
+
+    def save_figure(fig, filename):
+        path = output_dir / filename
+        fig.savefig(path, dpi=dpi, bbox_inches="tight", facecolor="white")
+        plt.close(fig)
+        saved_paths.append(path)
+
+    # Validation permutation importance (same values and error bars as dashboard).
+    fig, ax = plt.subplots(figsize=(8.5, 4.8), layout="constrained")
+    ax.barh(
+        plot_importance["Feature"],
+        plot_importance["Importance"],
+        xerr=plot_importance["Std"],
+        color="#4C78A8",
+        alpha=0.85,
+        capsize=4
+    )
+    ax.axvline(0, color="gray", linestyle="--", linewidth=1)
+    ax.set_title("Permutation Feature Importance (Validation Set)", fontsize=13)
+    ax.set_xlabel("Increase in MSE")
+    ax.invert_yaxis()
+    ax.set_axisbelow(True)
+    ax.grid(axis="x", alpha=0.25)
+    save_figure(fig, "feature_importance.png")
+
+    # Pearson correlation is computed from the training features only.
+    fig, ax = plt.subplots(figsize=(8.2, 6.6), layout="constrained")
+    heatmap = ax.imshow(correlation_matrix, cmap="coolwarm", vmin=-1, vmax=1)
+    names = correlation_matrix.columns.tolist()
+    ax.set_xticks(np.arange(len(names)), labels=names, rotation=40, ha="right")
+    ax.set_yticks(np.arange(len(names)), labels=names)
+    ax.set_title("Feature Correlation (Train Set)", fontsize=13)
+    for i in range(len(names)):
+        for j in range(len(names)):
+            value = correlation_matrix.iloc[i, j]
+            ax.text(j, i, f"{value:.2f}" if np.isfinite(value) else "N/A",
+                    ha="center", va="center",
+                    color="white" if np.isfinite(value) and abs(value) >= 0.7 else "black",
+                    fontsize=10)
+    fig.colorbar(heatmap, ax=ax, label="Pearson correlation")
+    save_figure(fig, "feature_correlation.png")
+
+    # Held-out test predictions with identical axis scales and y=x reference.
+    fig, ax = plt.subplots(figsize=(6.2, 6.0), layout="constrained")
+    ax.scatter(y_test, test_prediction, color="#4C78A8", alpha=0.8, s=35,
+               label="FP32 MLP")
+    minimum = float(min(y_test.min(), test_prediction.min()))
+    maximum = float(max(y_test.max(), test_prediction.max()))
+    margin = max((maximum - minimum) * 0.04, 0.1)
+    lower, upper = minimum - margin, maximum + margin
+    ax.plot([lower, upper], [lower, upper], "--", color="gray",
+            linewidth=1.2, label="Ideal prediction")
+    ax.set(xlim=(lower, upper), ylim=(lower, upper),
+           xlabel="Actual SOH (%)", ylabel="Predicted SOH (%)",
+           title="Predicted vs Actual (Internal Test Set)")
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_axisbelow(True)
+    ax.grid(alpha=0.2)
+    ax.legend(loc="best")
+    save_figure(fig, "predicted_vs_actual.png")
+
+    zip_path = output_dir.parent / f"{output_dir.name}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in saved_paths:
+            archive.write(path, arcname=path.name)
+    print(f"Saved report plots to {output_dir}/ and {zip_path}")
+    return [str(path) for path in saved_paths], str(zip_path)
+
+
+def show_diagnostics(result, split, config, report_dir="report_plots"):
+    """Validation importance, test metrics, six plots and downloadable report figures."""
     model, scaler = result["model"], result["scaler"]
     train_history, val_history = result["train_history"], result["val_history"]
     X_train = split["X_train"]
@@ -559,4 +635,13 @@ def show_diagnostics(result, split, config):
     # ============================================================
     plt.tight_layout(pad=1.5)
     plt.show()
-    return {"MSE": MSE, "MAE": MAE, "R2": R2, "feature_importance": feature_importance_df}
+
+    plot_files, report_zip = save_report_plots(
+        plot_importance, correlation_matrix, y_test, test_prediction,
+        output_dir=report_dir
+    )
+    return {
+        "MSE": MSE, "MAE": MAE, "R2": R2,
+        "feature_importance": feature_importance_df,
+        "plot_files": plot_files, "report_plots_zip": report_zip
+    }
