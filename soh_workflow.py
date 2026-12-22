@@ -193,7 +193,7 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
     ):
         raise ValueError("WRS scale does not match baseline and saved factor. Rerun 02.")
 
-    print(f"Verified all 3 model files (model_id={checkpoint['model_id']}, WRS factor={factor:g}).")
+    print(f"Model compatibility: OK | WRS factor: {factor:g}")
 
 
     if convert_firmware_zip:
@@ -206,7 +206,6 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
     external = pd.read_csv(csv_path, dtype={"cell_global_id": str})
     if external.empty:
         raise ValueError("External CSV contains no rows.")
-    print(f"External rows: {len(external)}")
 
 
     # Reuse the existing predictor with no change to its model ID checks.
@@ -256,21 +255,29 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
     results["int8_hidden_clipped"] = hidden_saturation(X_scaled, *loaded["INT8 PTQ"])
     results["wrs_hidden_clipped"] = hidden_saturation(X_scaled, *loaded["WRS PTQ"])
 
-    results.to_csv(output_csv, index=False)
     target = checkpoint["target"]
-    columns = [
-        "cell_global_id", target, "fp32_soh_pct", "int8_soh_pct", "wrs_soh_pct",
-        "outside_train_range", "int8_input_clipped", "wrs_input_clipped",
-        "int8_hidden_clipped", "wrs_hidden_clipped",
-    ]
-    display(results[[c for c in columns if c in results]].round(6))
-
-
     pred_columns = {
         "FP32": "fp32_soh_pct",
         "INT8 PTQ": "int8_soh_pct",
         "WRS PTQ": "wrs_soh_pct",
     }
+
+    # Keep all raw estimates, and flag extrapolation without artificially clamping SOH.
+    for col in pred_columns.values():
+        results[col.replace("_soh_pct", "_soh_outside_0_100")] = (
+            (results[col] < 0) | (results[col] > 100)
+        )
+    results.to_csv(output_csv, index=False)
+
+    # Compact prediction table; full diagnostics remain in the saved CSV.
+    cols = ["cell_global_id", target, *pred_columns.values()]
+    shown = results[[c for c in cols if c in results]].rename(columns={
+        "cell_global_id": "Cell", target: "Actual (%)",
+        "fp32_soh_pct": "FP32 (%)", "int8_soh_pct": "INT8 (%)",
+        "wrs_soh_pct": "WRS (%)",
+    }).round(4)
+    display(shown)
+    
     label = (pd.to_numeric(results[target], errors="raise").to_numpy(float)
              if target in results else np.full(len(results), np.nan))
     mask = np.isfinite(label)
@@ -289,28 +296,61 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
                        if nonzero.any() else np.nan,
         }
     metrics = pd.DataFrame(summary).T
+    metrics["Labeled rows"] = metrics["Labeled rows"].astype(int)
     metrics["Input clipped rows"] = [
         0, int(results["int8_input_clipped"].sum()), int(results["wrs_input_clipped"].sum())
     ]
     metrics["Hidden clipped rows"] = [
         0, int(results["int8_hidden_clipped"].sum()), int(results["wrs_hidden_clipped"].sum())
     ]
+    metrics["SOH outside 0–100% rows"] = [
+        int(results[col.replace("_soh_pct", "_soh_outside_0_100")].sum())
+        for col in pred_columns.values()
+    ]
     metrics.to_csv(metrics_csv)
-    display(metrics.round(6))
 
-    print(f"Outside training range: {int(results['outside_train_range'].sum())}/{len(results)} rows.")
+    # N/A is a display convention only, not a numeric R² value.
+    # Keep numeric metrics (including undefined values) in the returned dataframe/CSV.
+    metrics_view = metrics[["MAE", "MSE", "R²", "MAPE (%)"]].rename(
+        columns={"MAE": "MAE (pp)", "MSE": "MSE (pp²)"}
+    ).round(4)
+    metrics_view = metrics_view.astype(object).where(metrics_view.notna(), "N/A")
+    display(metrics_view)
+
+    n_rows = len(results)
+    n_labeled = int(mask.sum())
+    info = f"Validation: {n_rows} rows | {n_labeled} labeled"
     if "cell_global_id" in results:
         cells = results["cell_global_id"].dropna()
-        print(f"Distinct cell IDs: {cells.nunique()} (rows are not necessarily independent RPTs).")
+        info += f" | {cells.nunique()} distinct cell IDs"
         overlap = set(cells) & set(checkpoint["training_cell_ids"])
         if overlap:
             print(f"WARNING: Training IDs overlap with external IDs: {sorted(overlap)}")
-    if not mask.any():
-        print("No valid SOH labels: validation metrics unavailable; estimates only.")
-    elif denom == 0 or mask.sum() < 2:
-        print("R² undefined for one labeled row or constant SOH labels.")
-    print("Confirm the label's reference capacity before interpreting errors.")
-    print(f"Saved: {output_csv}, {metrics_csv}")
+    print(info)
+    if n_labeled == 0:
+        print("No valid SOH labels: errors are N/A.")
+    elif n_labeled < 2 or denom == 0:
+        print("R²: N/A (one labeled row or constant SOH).")
+    if "cell_global_id" in results and cells.nunique() < n_rows:
+        print("Repeated rows of the same cell are not independent battery samples.")
 
+    print(f"Outside training feature range: {int(results['outside_train_range'].sum())}/{n_rows} rows.")
+    print(
+        f"Input clipping (INT8 / WRS): {metrics.loc['INT8 PTQ', 'Input clipped rows']} / "
+        f"{metrics.loc['WRS PTQ', 'Input clipped rows']} rows | "
+        f"Hidden clipping: {metrics.loc['INT8 PTQ', 'Hidden clipped rows']} / "
+        f"{metrics.loc['WRS PTQ', 'Hidden clipped rows']} rows."
+    )
+    outside_soh = {
+        name: int(metrics.loc[name, "SOH outside 0–100% rows"])
+        for name in pred_columns if metrics.loc[name, "SOH outside 0–100% rows"] > 0
+    }
+    if outside_soh:
+        print("Raw estimates outside 0–100% (not clamped): " +
+              ", ".join(f"{name} {count}/{n_rows}" for name, count in outside_soh.items()) +
+              ". Check feature domain and SOH reference capacity.")
+    elif n_labeled:
+        print("Confirm the SOH reference capacity before interpreting errors.")
+    print(f"Saved: {output_csv}, {metrics_csv}")
 
     return results, metrics
