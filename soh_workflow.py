@@ -1,0 +1,316 @@
+"""High-level SOH workflows for notebooks 02 and 03.
+
+Uses the existing soh_quantization.py, predict_external.py, and (for firmware
+ZIP conversion only) convert_external_features.py. No external-data fitting.
+"""
+from pathlib import Path
+from contextlib import redirect_stdout
+from tempfile import TemporaryDirectory
+import io
+import warnings
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import torch
+from IPython.display import display
+
+from soh_quantization import (
+    load_quantization_data, quantize, export_int8, performance,
+    quantize_bias_int32, fixed_point_multiplier,
+)
+from predict_external import load_quantized, predict_int8, predict_external, standardize, QMAX, I32
+
+
+def make_wrs(data, baseline, factor):
+    # Deep-copy all layer parameters; keep baseline weights and hidden ranges.
+    params = [
+        {key: value.copy() if isinstance(value, np.ndarray) else value
+         for key, value in layer.items()}
+        for layer in baseline["params"]
+    ]
+    first = params[0]
+    input_scale = float(baseline["input_scale"]) * float(factor)
+    if not np.isfinite(input_scale) or input_scale <= 0:
+        raise ValueError("Invalid widened input scale.")
+
+    # Recompute from original FP32 bias, not already-rounded INT32 bias.
+    fp32_bias = data["model"].network[0].bias.detach().cpu().numpy()
+    first["input_scale"] = input_scale
+    first["bias"] = quantize_bias_int32(
+        fp32_bias, input_scale, first["weight_scale"]
+    )
+    first["multiplier"], first["shift"] = fixed_point_multiplier(
+        input_scale * first["weight_scale"] / first["output_scale"]
+    )
+
+    # Check all integer accumulator and intermediate requantization bounds.
+    for i, layer in enumerate(params):
+        bound = QMAX * np.abs(layer["weight"].astype(np.int64)).sum(axis=1)
+        bound += np.abs(layer["bias"].astype(np.int64))
+        if np.any(bound > I32.max):
+            raise OverflowError(f"Layer {i+1}: INT32 accumulator overflow risk.")
+        if "multiplier" in layer:
+            shift = int(layer["shift"])
+            rounding = (1 << (shift - 1)) if shift else 0
+            if int(bound.max()) * int(layer["multiplier"]) + rounding > np.iinfo(np.int64).max:
+                raise OverflowError(f"Layer {i+1}: INT64 requantization overflow risk.")
+
+    return {
+        "input_scale": input_scale,
+        "params": params,
+        "prediction": predict_int8(data["X_test_scaled"], input_scale, params),
+    }
+
+
+def hidden_saturation(X_scaled, input_scale, params):
+    q = np.clip(np.rint(X_scaled / input_scale), -QMAX, QMAX).astype(np.int8)
+    flags = []
+    for layer in params[:-1]:
+        acc = q.astype(np.int64) @ layer["weight"].astype(np.int64).T
+        acc += layer["bias"].astype(np.int64)
+        if np.any(acc < I32.min) or np.any(acc > I32.max):
+            raise OverflowError("Hidden layer accumulator exceeds INT32.")
+        raw = np.maximum(acc, 0) * np.int64(layer["multiplier"])
+        shift = layer["shift"]
+        if shift:
+            raw = (raw + (1 << (shift - 1))) >> shift
+        flags.append((raw > QMAX).any(axis=1))
+        q = np.clip(raw, 0, QMAX).astype(np.int8)
+    return np.column_stack(flags).any(axis=1)
+
+
+def run_quantization(train_csv="ELEcourse.csv", fp32_model="soh_mlp_fp32.pt",
+                     int8_model="soh_mlp_int8.npz", wrs_model="soh_mlp_int8_wrs.npz",
+                     wrs_factor=2.2):
+    """Produce matching INT8 + WRS artifacts and display held-out test metrics."""
+    for path in (train_csv, fp32_model):
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"Missing {path}. Upload the original CSV and the model from 01.")
+    if not np.isfinite(wrs_factor) or wrs_factor < 1:
+        raise ValueError("wrs_factor must be finite and >= 1.")
+    if Path(int8_model).resolve() == Path(wrs_model).resolve():
+        raise ValueError("Use different filenames for INT8 and WRS.")
+
+
+    data = load_quantization_data(train_csv, fp32_model)
+    baseline = quantize(data)
+
+
+    wrs = make_wrs(data, baseline, wrs_factor)
+
+    export_int8(data, baseline, int8_model, predictions_path="soh_test_predictions.csv")
+    export_int8(data, wrs, wrs_model, predictions_path="soh_test_predictions_wrs.csv")
+
+    # Store the experimental factor without changing existing NPZ field names.
+    with np.load(wrs_model, allow_pickle=False) as saved:
+        wrs_export = {key: saved[key].copy() for key in saved.files}
+    wrs_export["wrs_factor"] = np.float64(wrs_factor)
+    np.savez(wrs_model, **wrs_export)
+
+    # Reload from disk using the same validation and inference code as 03.
+    # This checks model ID, feature order, and scaler compatibility.
+    predictions = {"FP32": data["fp32"]}
+    for name, path, expected in [
+        ("INT8 PTQ", int8_model, baseline),
+        ("WRS PTQ", wrs_model, wrs),
+    ]:
+        scale, params = load_quantized(path, data["checkpoint"])
+        pred = predict_int8(data["X_test_scaled"], scale, params)
+        np.testing.assert_array_equal(pred, expected["prediction"])
+        predictions[name] = pred
+
+    print("Verified: both INT8 models match FP32 model_id =", data["checkpoint"]["model_id"])
+
+
+    y = data["y_test"]
+    X_test = data["X_test_scaled"]
+    summary = pd.DataFrame({
+        name: performance(y, pred) for name, pred in predictions.items()
+    }).T
+    summary["Input clipped rows"] = [
+        0,
+        int((np.abs(np.rint(X_test / baseline["input_scale"])) > QMAX).any(axis=1).sum()),
+        int((np.abs(np.rint(X_test / wrs["input_scale"])) > QMAX).any(axis=1).sum()),
+    ]
+    summary["Input scale"] = [np.nan, baseline["input_scale"], wrs["input_scale"]]
+    summary.to_csv("internal_quantization_comparison.csv")
+    display(summary.round(6))
+
+    fp32_bytes = sum(p.numel() * p.element_size() for p in data["model"].parameters())
+    int8_bytes = sum(l["weight"].nbytes + l["bias"].nbytes for l in baseline["params"])
+    print(f"Weight + bias storage: FP32 {fp32_bytes} B, INT8/WRS {int8_bytes} B "
+          f"({fp32_bytes/int8_bytes:.2f}x; excluding scales and metadata).")
+
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    for name, pred in predictions.items():
+        ax.scatter(y, pred, s=22, alpha=0.65, label=name)
+    lo = min(y.min(), *(p.min() for p in predictions.values()))
+    hi = max(y.max(), *(p.max() for p in predictions.values()))
+    ax.plot([lo, hi], [lo, hi], "--", color="gray", label="Ideal")
+    ax.set(xlabel="Actual SOH (%)", ylabel="Estimated SOH (%)", title="Internal test")
+    ax.grid(alpha=0.2)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig("internal_quantization_comparison.png", dpi=180)
+    plt.show()
+
+
+    return summary
+
+
+def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
+                            int8_model="soh_mlp_int8.npz", wrs_model="soh_mlp_int8_wrs.npz",
+                            convert_firmware_zip=False,
+                            firmware_zip="SOH_features_cellC_RPT1.zip", basis="cell",
+                            output_csv="external_validation_comparison.csv",
+                            metrics_csv="external_validation_metrics.csv"):
+    """Validate the three matching saved models; return (per-row results, metrics)."""
+    for path in (fp32_model, int8_model, wrs_model):
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"Missing {path}. Transfer all three model files from 01/02.")
+
+    checkpoint = torch.load(fp32_model, map_location="cpu", weights_only=True)
+    loaded = {}
+    for name, path in [("INT8 PTQ", int8_model), ("WRS PTQ", wrs_model)]:
+        try:
+            loaded[name] = load_quantized(path, checkpoint)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name}: {path} is incompatible with {fp32_model}. "
+                "Run all cells in 02 using this exact FP32 checkpoint, then transfer both new NPZ files. "
+                f"Details: {exc}"
+            ) from exc
+
+    # Detect an accidentally duplicated baseline file or stale non-WRS file.
+    with np.load(wrs_model, allow_pickle=False) as saved:
+        if "wrs_factor" not in saved.files:
+            raise ValueError("WRS metadata missing. Regenerate WRS using the revised 02.")
+        factor = float(saved["wrs_factor"].item())
+    if not np.isfinite(factor) or factor < 1 or not np.isclose(
+        loaded["WRS PTQ"][0], loaded["INT8 PTQ"][0] * factor, rtol=1e-10, atol=0
+    ):
+        raise ValueError("WRS scale does not match baseline and saved factor. Rerun 02.")
+
+    print(f"Verified all 3 model files (model_id={checkpoint['model_id']}, WRS factor={factor:g}).")
+
+
+    if convert_firmware_zip:
+        from convert_external_features import convert_zip
+        external = convert_zip(firmware_zip, basis=basis)
+        external.to_csv(csv_path, index=False)
+    elif not Path(csv_path).is_file():
+        raise FileNotFoundError(f"Missing {csv_path}. Set the exact CSV filename or enable convert_firmware_zip.")
+
+    external = pd.read_csv(csv_path, dtype={"cell_global_id": str})
+    if external.empty:
+        raise ValueError("External CSV contains no rows.")
+    print(f"External rows: {len(external)}")
+
+
+    # Reuse the existing predictor with no change to its model ID checks.
+    # Capture expected diagnostic warnings (reported in the final table).
+    # Unexpected warnings still appear normally.
+    def quiet_validation(path, output_path):
+        with warnings.catch_warnings(record=True) as recorded, redirect_stdout(io.StringIO()):
+            warnings.simplefilter("always")
+            result = predict_external(
+                csv_path=csv_path,
+                model_path=fp32_model,
+                int8_path=path,
+                output_path=output_path,
+            )
+        for item in recorded:
+            msg = str(item.message)
+            if not (
+                item.category is UserWarning and
+                ("row(s) outside training range" in msg or
+                 "INT8 input saturation detected" in msg or
+                 "External IDs overlap with training IDs" in msg)
+            ):
+                warnings.warn(msg, item.category, stacklevel=2)
+        return result
+
+    with TemporaryDirectory() as tmp:
+        int8_results = quiet_validation(int8_model, str(Path(tmp) / "int8.csv"))
+        wrs_results = quiet_validation(wrs_model, str(Path(tmp) / "wrs.csv"))
+
+    # Both passes must have used exactly the same data and FP32 estimates.
+    np.testing.assert_array_equal(int8_results["fp32_soh_pct"], wrs_results["fp32_soh_pct"])
+    results = int8_results.copy()
+    results["wrs_soh_pct"] = wrs_results["int8_soh_pct"]
+    results["wrs_input_clipped"] = wrs_results["int8_input_clipped"]
+    results["wrs_clipped_features"] = wrs_results["int8_clipped_features"]
+    results["fp32_wrs_abs_difference"] = np.abs(
+        results["fp32_soh_pct"] - results["wrs_soh_pct"]
+    )
+
+    # Newly widened inputs may still saturate hidden layers.
+    # Match predict_int8's integer rounding; report clipping before saturation.
+    features = list(checkpoint["features"])
+    X = results[features].to_numpy(dtype=np.float32)
+    X_scaled = standardize(X, checkpoint["scaler_mean"], checkpoint["scaler_scale"])
+
+
+    results["int8_hidden_clipped"] = hidden_saturation(X_scaled, *loaded["INT8 PTQ"])
+    results["wrs_hidden_clipped"] = hidden_saturation(X_scaled, *loaded["WRS PTQ"])
+
+    results.to_csv(output_csv, index=False)
+    target = checkpoint["target"]
+    columns = [
+        "cell_global_id", target, "fp32_soh_pct", "int8_soh_pct", "wrs_soh_pct",
+        "outside_train_range", "int8_input_clipped", "wrs_input_clipped",
+        "int8_hidden_clipped", "wrs_hidden_clipped",
+    ]
+    display(results[[c for c in columns if c in results]].round(6))
+
+
+    pred_columns = {
+        "FP32": "fp32_soh_pct",
+        "INT8 PTQ": "int8_soh_pct",
+        "WRS PTQ": "wrs_soh_pct",
+    }
+    label = (pd.to_numeric(results[target], errors="raise").to_numpy(float)
+             if target in results else np.full(len(results), np.nan))
+    mask = np.isfinite(label)
+    nonzero = mask & (label != 0)
+    summary = {}
+    for name, col in pred_columns.items():
+        pred = results[col].to_numpy(float)
+        err = pred[mask] - label[mask]
+        denom = np.sum((label[mask] - label[mask].mean())**2) if mask.any() else 0
+        summary[name] = {
+            "Labeled rows": int(mask.sum()),
+            "MAE": np.mean(np.abs(err)) if mask.any() else np.nan,
+            "MSE": np.mean(err**2) if mask.any() else np.nan,
+            "R²": 1 - np.sum(err**2) / denom if mask.sum() >= 2 and denom > 0 else np.nan,
+            "MAPE (%)": np.mean(np.abs((pred[nonzero] - label[nonzero]) / label[nonzero])) * 100
+                       if nonzero.any() else np.nan,
+        }
+    metrics = pd.DataFrame(summary).T
+    metrics["Input clipped rows"] = [
+        0, int(results["int8_input_clipped"].sum()), int(results["wrs_input_clipped"].sum())
+    ]
+    metrics["Hidden clipped rows"] = [
+        0, int(results["int8_hidden_clipped"].sum()), int(results["wrs_hidden_clipped"].sum())
+    ]
+    metrics.to_csv(metrics_csv)
+    display(metrics.round(6))
+
+    print(f"Outside training range: {int(results['outside_train_range'].sum())}/{len(results)} rows.")
+    if "cell_global_id" in results:
+        cells = results["cell_global_id"].dropna()
+        print(f"Distinct cell IDs: {cells.nunique()} (rows are not necessarily independent RPTs).")
+        overlap = set(cells) & set(checkpoint["training_cell_ids"])
+        if overlap:
+            print(f"WARNING: Training IDs overlap with external IDs: {sorted(overlap)}")
+    if not mask.any():
+        print("No valid SOH labels: validation metrics unavailable; estimates only.")
+    elif denom == 0 or mask.sum() < 2:
+        print("R² undefined for one labeled row or constant SOH labels.")
+    print("Confirm the label's reference capacity before interpreting errors.")
+    print(f"Saved: {output_csv}, {metrics_csv}")
+
+
+    return results, metrics
