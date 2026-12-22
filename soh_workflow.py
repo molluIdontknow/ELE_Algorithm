@@ -160,13 +160,43 @@ def run_quantization(train_csv="ELEcourse.csv", fp32_model="soh_mlp_fp32.pt",
     return summary
 
 
+def external_error_summary(results, target, pred_columns):
+    """Return per-model absolute error extremes; store per-row errors in %p."""
+    label = (pd.to_numeric(results[target], errors="raise").to_numpy(float)
+             if target in results else np.full(len(results), np.nan))
+    mask = np.isfinite(label)
+    labeled_positions = np.flatnonzero(mask)
+    summary = {}
+    for name, col in pred_columns.items():
+        pred = results[col].to_numpy(float)
+        if not np.isfinite(pred[mask]).all():
+            raise ValueError(f"{name}: non-finite SOH estimate for a labeled row.")
+        abs_err = np.abs(pred[mask] - label[mask])
+        per_row = np.full(len(results), np.nan)
+        per_row[mask] = abs_err
+        results[col.replace("_soh_pct", "_abs_error_pp")] = per_row
+        worst_cell = None
+        if abs_err.size and "cell_global_id" in results:
+            # On a tie, report the first worst row in CSV order.
+            worst_cell = results["cell_global_id"].iloc[
+                labeled_positions[int(abs_err.argmax())]
+            ]
+        summary[name] = {
+            "Labeled rows": int(mask.sum()),
+            "Max |error| (pp)": float(abs_err.max()) if abs_err.size else np.nan,
+            "Min |error| (pp)": float(abs_err.min()) if abs_err.size else np.nan,
+            "Worst cell": worst_cell,
+        }
+    return pd.DataFrame.from_dict(summary, orient="index")
+
+
 def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
                             int8_model="soh_mlp_int8.npz", wrs_model="soh_mlp_int8_wrs.npz",
                             convert_firmware_zip=False,
                             firmware_zip="SOH_features_cellC_RPT1.zip", basis="cell",
                             output_csv="external_validation_comparison.csv",
                             metrics_csv="external_validation_metrics.csv"):
-    """Validate the three matching saved models; return (per-row results, metrics)."""
+    """Validate saved models; return per-row results and absolute error extrema."""
     for path in (fp32_model, int8_model, wrs_model):
         if not Path(path).is_file():
             raise FileNotFoundError(f"Missing {path}. Transfer all three model files from 01/02.")
@@ -267,36 +297,22 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
         results[col.replace("_soh_pct", "_soh_outside_0_100")] = (
             (results[col] < 0) | (results[col] > 100)
         )
+    metrics = external_error_summary(results, target, pred_columns)
     results.to_csv(output_csv, index=False)
 
-    # Compact prediction table; full diagnostics remain in the saved CSV.
+    # Compact estimate table; absolute errors and full diagnostics are in the CSV.
     cols = ["cell_global_id", target, *pred_columns.values()]
     shown = results[[c for c in cols if c in results]].rename(columns={
         "cell_global_id": "Cell", target: "Actual (%)",
         "fp32_soh_pct": "FP32 (%)", "int8_soh_pct": "INT8 (%)",
         "wrs_soh_pct": "WRS (%)",
-    }).round(4)
+    })
+    # float64 makes pandas decimal rounding visibly consistent for float32 outputs.
+    for col in ["Actual (%)", "FP32 (%)", "INT8 (%)", "WRS (%)"]:
+        if col in shown:
+            shown[col] = pd.to_numeric(shown[col], errors="raise").astype(float).round(4)
     display(shown)
-    
-    label = (pd.to_numeric(results[target], errors="raise").to_numpy(float)
-             if target in results else np.full(len(results), np.nan))
-    mask = np.isfinite(label)
-    nonzero = mask & (label != 0)
-    summary = {}
-    for name, col in pred_columns.items():
-        pred = results[col].to_numpy(float)
-        err = pred[mask] - label[mask]
-        denom = np.sum((label[mask] - label[mask].mean())**2) if mask.any() else 0
-        summary[name] = {
-            "Labeled rows": int(mask.sum()),
-            "MAE": np.mean(np.abs(err)) if mask.any() else np.nan,
-            "MSE": np.mean(err**2) if mask.any() else np.nan,
-            "R²": 1 - np.sum(err**2) / denom if mask.sum() >= 2 and denom > 0 else np.nan,
-            "MAPE (%)": np.mean(np.abs((pred[nonzero] - label[nonzero]) / label[nonzero])) * 100
-                       if nonzero.any() else np.nan,
-        }
-    metrics = pd.DataFrame(summary).T
-    metrics["Labeled rows"] = metrics["Labeled rows"].astype(int)
+
     metrics["Input clipped rows"] = [
         0, int(results["int8_input_clipped"].sum()), int(results["wrs_input_clipped"].sum())
     ]
@@ -309,16 +325,15 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
     ]
     metrics.to_csv(metrics_csv)
 
-    # N/A is a display convention only, not a numeric R² value.
-    # Keep numeric metrics (including undefined values) in the returned dataframe/CSV.
-    metrics_view = metrics[["MAE", "MSE", "R²", "MAPE (%)"]].rename(
-        columns={"MAE": "MAE (pp)", "MSE": "MSE (pp²)"}
-    ).round(4)
+    # Keep missing numeric errors as NaN in the dataframe/CSV, display N/A.
+    metrics_view = metrics[[
+        "Labeled rows", "Max |error| (pp)", "Min |error| (pp)", "Worst cell"
+    ]].round(4)
     metrics_view = metrics_view.astype(object).where(metrics_view.notna(), "N/A")
     display(metrics_view)
 
     n_rows = len(results)
-    n_labeled = int(mask.sum())
+    n_labeled = int(metrics["Labeled rows"].iloc[0])
     info = f"Validation: {n_rows} rows | {n_labeled} labeled"
     if "cell_global_id" in results:
         cells = results["cell_global_id"].dropna()
@@ -329,8 +344,8 @@ def run_external_validation(csv_path, fp32_model="soh_mlp_fp32.pt",
     print(info)
     if n_labeled == 0:
         print("No valid SOH labels: errors are N/A.")
-    elif n_labeled < 2 or denom == 0:
-        print("R²: N/A (one labeled row or constant SOH).")
+    elif n_labeled == 1:
+        print("One labeled row: maximum and minimum absolute errors are identical.")
     if "cell_global_id" in results and cells.nunique() < n_rows:
         print("Repeated rows of the same cell are not independent battery samples.")
 
